@@ -1088,7 +1088,7 @@ jobs:
       - name: 复制package到build-Image_Builder
         run: |
           cd $GITHUB_WORKSPACE/package/
-          rm -rf kernel_*
+          rm -rf kernel_* kernel-[0-9]*.apk
           cp -n $GITHUB_WORKSPACE/package/* $IMAGE_BUILDER_ROOT_PATH/packages/ 2>/dev/null || true
           # 确保不存在空的 repositories 文件（空 repositories 会导致 apk 读取到 0 个软件源从而丢失所有基础包）
           rm -f $IMAGE_BUILDER_ROOT_PATH/repositories
@@ -1101,25 +1101,167 @@ jobs:
           touch $GITHUB_WORKSPACE/workspace/openwrt/staging_dir/host/ssl/openssl.cnf
           echo "OPENSSL_CONF=$IMAGE_BUILDER_ROOT_PATH/staging_dir/host/etc/ssl/openssl.cnf" >> $GITHUB_ENV
 
-      - name: 制作包列表
-        run: |
-          echo "packages 目录下共有 $(ls -1 $IMAGE_BUILDER_ROOT_PATH/packages/*.apk 2>/dev/null | wc -l) 个 apk 文件"
-          raw_pkgs=$(sed -n "/^CONFIG_PACKAGE_[-a-zA-Z0-9]\{1,99\}=y$/p" build1.config | sed -e "s/CONFIG_PACKAGE_//g" -e "s/=y//g")
-          valid_pkgs=""
-          for pkg in $raw_pkgs; do
-            if ls $IMAGE_BUILDER_ROOT_PATH/packages/${pkg}-* $IMAGE_BUILDER_ROOT_PATH/packages/${pkg}_* >/dev/null 2>&1; then
-              valid_pkgs="$valid_pkgs $pkg"
-            else
-              echo "::warning ::软件包 $pkg 未在 packages 目录中找到，已跳过安装"
-            fi
-          done
-          echo $valid_pkgs > package.list
-          echo "最终安装软件包数量: $(wc -w < package.list)"
-
       - name: 覆盖配置文件
         run: |
-          rm -rf $IMAGE_BUILDER_ROOT_PATH/.config
-          cat build1.config > $IMAGE_BUILDER_ROOT_PATH/.config
+          rm -rf "$IMAGE_BUILDER_ROOT_PATH/.config"
+          cp -f "$GITHUB_WORKSPACE/build1.config" "$IMAGE_BUILDER_ROOT_PATH/.config"
+
+      - name: 制作包列表
+        run: |
+          shopt -s nullglob
+          apk_files=("$IMAGE_BUILDER_ROOT_PATH"/packages/*.apk)
+          ipk_files=("$IMAGE_BUILDER_ROOT_PATH"/packages/*.ipk)
+          echo "packages 目录下共有 ${#apk_files[@]} 个 apk 文件，${#ipk_files[@]} 个 ipk 文件"
+
+          # 刷新 ImageBuilder 的包索引，以便准确识别包名、ABI 后缀及虚拟提供（provides）
+          make -s -C "$IMAGE_BUILDER_ROOT_PATH" _check_keys package_index || true
+          if [ ${#apk_files[@]} -gt 0 ] && [ -x "$IMAGE_BUILDER_ROOT_PATH/staging_dir/host/bin/apk" ]; then
+            (cd "$IMAGE_BUILDER_ROOT_PATH/packages" && "$IMAGE_BUILDER_ROOT_PATH/staging_dir/host/bin/apk" mkndx --allow-untrusted --output packages.adb *.apk >/dev/null 2>&1) || true
+          fi
+
+          IB_ROOT="$IMAGE_BUILDER_ROOT_PATH" \
+          BUILD1_CONFIG="$GITHUB_WORKSPACE/build1.config" \
+          PACKAGE_LIST_OUT="$GITHUB_WORKSPACE/package.list" \
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import re
+          import subprocess
+
+          ib_root = os.environ["IB_ROOT"]
+          pkg_dir = os.path.join(ib_root, "packages")
+          config_path = os.environ["BUILD1_CONFIG"]
+          out_path = os.environ["PACKAGE_LIST_OUT"]
+
+          available = set()
+
+          def extract_apk_names(filename):
+              stem = filename[:-4] if filename.endswith(".apk") else filename
+              # 匹配 OpenWrt apk 包格式：<name>-<ver>-r<rel> 或 <name>-<ver>
+              m = re.match(r"^(.*)-(\d[^-]*)-r\d+$", stem)
+              if m:
+                  name = m.group(1)
+              else:
+                  parts = stem.rsplit("-", 1)
+                  if len(parts) == 2 and re.match(r"^\d", parts[1]):
+                      name = parts[0]
+                  else:
+                      name = stem
+              res = {name}
+              # 若包名包含 ABI 版本后缀（如 libusb-1.0-0, liblua5.3-5.3, libsqlite3-0），提取基础包名
+              base = re.sub(r"-\d+(\.\d+)?$", "", name)
+              if base:
+                  res.add(base)
+              return res
+
+          apk_files = glob.glob(os.path.join(pkg_dir, "*.apk"))
+          ipk_files = glob.glob(os.path.join(pkg_dir, "*.ipk"))
+
+          # 1. 优先从所有软件包文件名解析可用包名（作为全量保底）
+          for path in apk_files:
+              available.update(extract_apk_names(os.path.basename(path)))
+
+          for path in ipk_files:
+              fn = os.path.basename(path)
+              m = re.match(r"^(.+?)_[0-9][^_]*_.+\.ipk$", fn) or re.match(r"^(.+?)_[^_]+_[^_]+\.ipk$", fn)
+              if m:
+                  name = m.group(1)
+                  available.add(name)
+                  base = re.sub(r"-\d+(\.\d+)?$", "", name)
+                  if base:
+                      available.add(base)
+
+          # 2. 如果存在 apk 索引文件，通过 adbdump 读取 tags (abiversion) 和 provides 补充到 available
+          apk_bin = os.path.join(ib_root, "staging_dir", "host", "bin", "apk")
+          adb_path = os.path.join(pkg_dir, "packages.adb")
+          if apk_files and os.path.isfile(adb_path) and os.path.getsize(adb_path) > 0 and os.access(apk_bin, os.X_OK):
+              try:
+                  res = subprocess.run(
+                      [apk_bin, "adbdump", "--format", "json", adb_path],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  data = json.loads(res.stdout)
+                  if isinstance(data, dict) and "packages" in data:
+                      data = data["packages"]
+                  for item in data:
+                      name = item.get("name", "")
+                      if name:
+                          available.add(name)
+                          base = re.sub(r"-\d+(\.\d+)?$", "", name)
+                          if base:
+                              available.add(base)
+                      for tag in item.get("tags", []):
+                          if tag.startswith("openwrt:abiversion="):
+                              abi = tag.split("=", 1)[1]
+                              if abi and name.endswith(abi):
+                                  available.add(name[:-len(abi)])
+                              break
+                      for prov in item.get("provides", []):
+                          p_name = prov.split("=", 1)[0]
+                          if p_name and not p_name.startswith(("@", "so:", "cmd:", "pc:")):
+                              available.add(p_name)
+              except Exception as exc:
+                  print(f"读取 apk 索引补充信息失败: {exc}")
+
+          # 3. 如果存在 ipk 索引文件 Packages，读取 provides 和 ABI 信息补充到 available
+          packages_index = os.path.join(pkg_dir, "Packages")
+          if ipk_files and os.path.isfile(packages_index) and os.path.getsize(packages_index) > 0:
+              try:
+                  with open(packages_index, "r", encoding="utf-8", errors="ignore") as f:
+                      content = f.read()
+                  for block in re.split(r"\n\s*\n", content.strip()):
+                      if not block.strip():
+                          continue
+                      pkg_name = ""
+                      abi_ver = ""
+                      provides = ""
+                      for line in block.splitlines():
+                          if line.startswith("Package:"):
+                              pkg_name = line.split(":", 1)[1].strip()
+                          elif line.startswith("ABIVersion:"):
+                              abi_ver = line.split(":", 1)[1].strip()
+                          elif line.startswith("Provides:"):
+                              provides = line.split(":", 1)[1].strip()
+                      if pkg_name:
+                          available.add(pkg_name)
+                          if abi_ver and pkg_name.endswith(abi_ver):
+                              available.add(pkg_name[:-len(abi_ver)])
+                      if provides:
+                          for item in provides.split(","):
+                              tokens = item.strip().split()
+                              if tokens:
+                                  available.add(tokens[0])
+              except Exception as exc:
+                  print(f"读取 Packages 索引补充信息失败: {exc}")
+
+          # 4. 从 .config 提取待安装软件包并过滤 Kconfig 开关
+          raw_pkgs = []
+          with open(config_path, "r", encoding="utf-8", errors="ignore") as f:
+              for line in f:
+                  m = re.match(r"^CONFIG_PACKAGE_([-a-zA-Z0-9.+_]+)=y$", line.strip())
+                  if not m:
+                      continue
+                  pkg = m.group(1)
+                  # 过滤 Kconfig 子开关（例如 ATH_DFS、MAC80211_MESH、NTFS-3G_HAS_PROBE、*_INCLUDE_*）
+                  if re.search(r"_[A-Z]", pkg) or not re.search(r"[a-z]", pkg):
+                      continue
+                  raw_pkgs.append(pkg)
+
+          valid_pkgs = []
+          for pkg in raw_pkgs:
+              if pkg in available:
+                  valid_pkgs.append(pkg)
+              else:
+                  print(f"::warning ::软件包 {pkg} 未在 packages 目录中找到，已跳过安装")
+
+          with open(out_path, "w", encoding="utf-8") as f:
+              f.write(" ".join(valid_pkgs) + "\n")
+
+          print(f"解析出可用软件包索引 {len(available)} 条，待检包 {len(raw_pkgs)} 个，最终安装软件包数量: {len(valid_pkgs)}")
+          PY
 
       - name: 镜像信息
         working-directory: ${{ env.IMAGE_BUILDER_ROOT_PATH }}
