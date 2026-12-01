@@ -33,7 +33,7 @@ jobs:
       id: time
       run: |
         sudo timedatectl set-timezone "Asia/Shanghai"
-        starttime=$(date +"%Y%m%d%H%M")
+        starttime=$(date +"%Y%m%d%H%M%S")
         echo starttime=$starttime >> "$GITHUB_OUTPUT"
         echo starttime=$starttime >> "$GITHUB_ENV"
         echo "::notice ::编译开始时间为：$starttime"
@@ -1408,9 +1408,30 @@ jobs:
 
       - name: 整理包生成 release body
         run: |
-          echo 编译完成于$(date +"%Y年%m月%d日%H时%M分%S秒") >> $UPLOAD_ROOT_PATH/release.txt
-          echo "编译的openwrt版本/分支: " $OPENWRT_TAG_BRANCH >> $UPLOAD_ROOT_PATH/release.txt
-          echo "编译使用的配置: " ${{ matrix.config }} >> $UPLOAD_ROOT_PATH/release.txt
+          DEFAULT_IP="$(grep "^ipaddr=" "$GITHUB_WORKSPACE/config/${{ matrix.config }}/OpenWrt-K/openwrtext.config" 2>/dev/null | cut -d= -f2)"
+          [ -z "$DEFAULT_IP" ] && DEFAULT_IP="192.168.1.1"
+
+          ST="${{ needs.planning.outputs.starttime }}"
+          if [ ${#ST} -ge 14 ]; then
+            START_TIME_FMT="${ST:0:4}年${ST:4:2}月${ST:6:2}日 ${ST:8:2}时${ST:10:2}分${ST:12:2}秒"
+          else
+            START_TIME_FMT="$ST"
+          fi
+          END_TIME_FMT="$(date +"%Y年%m月%d日 %H时%M分%S秒")"
+
+          cat <<EOF > $UPLOAD_ROOT_PATH/release.txt
+## 🚀 OpenWrt 固件发布信息
+
+| 配置项 | 详细信息 |
+| :--- | :--- |
+| 🕒 **编译起始时间** | $START_TIME_FMT |
+| ⏱️ **编译完成时间** | $END_TIME_FMT |
+| 🏷️ **源码版本 / 分支** | $OPENWRT_TAG_BRANCH |
+| 🎯 **目标平台架构** | ${{ matrix.target }} / ${{ matrix.subtarget }} |
+| ⚙️ **编译配置名称** | ${{ matrix.config }} |
+| 🌐 **默认后台 IP** | \`$DEFAULT_IP\` |
+| 🔑 **默认登录密码** | 无密码 / \`password\` |
+EOF
           latest_ver="$(curl -s -L --retry 6 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/${{ github.repository }}/releases 2>/dev/null | grep -E 'tag_name' | grep -E '(${{ matrix.target }}-${{ matrix.subtarget }})' | grep -E "($OPENWRT_TAG_BRANCH)" | sed -e 's/    "tag_name": "//' -e 's/",//' | sed -n '1p')"
           echo latest_ver=$latest_ver
           rm -rf $PACKAGECOMPARE_ROOT_PATH/*
@@ -1440,17 +1461,26 @@ jobs:
           cp -rf newkmod/* newpackage/
           ls $PACKAGECOMPARE_ROOT_PATH/newpackage/ | sort | uniq > newpackage.list
           sed -i -E -e "s/_[a-zA-Z0-9_-]+\.(ipk|apk)//g" -e "s/\.(ipk|apk)//g" newpackage.list 2>/dev/null || true && echo "list complete"
-          echo "内核版本: "$(sed -n '/kernel[-_]/p' newpackage.list | head -n1 | sed -e 's/kernel[-_]//') >> $UPLOAD_ROOT_PATH/release.txt
-          echo "包更改/版本升级列表:" >> $UPLOAD_ROOT_PATH/release.txt
+          KERNEL_VER="$(sed -n '/kernel[-_]/p' newpackage.list | head -n1 | sed -e 's/kernel[-_]//')"
+          [ -z "$KERNEL_VER" ] && KERNEL_VER="未知"
+          echo "| 🐧 **Linux 内核版本** | \`$KERNEL_VER\` |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "### 📦 软件包更新详情" >> $UPLOAD_ROOT_PATH/release.txt
           if [ -s oldpackage.list ]; then
             diff oldpackage.list newpackage.list -y -B -b | grep -E '[\|><]' > diff.temp || true
             if [ -s diff.temp ]; then
-              sed -e "/</s/^/delete:/g" -e "/|/s/^/update:/g" -e "/>/s/^/Add:/g" -e 's/[[:space:]]//g' -e 's/<//g' -e 's/>//g' -e 's/|/ > /g' -e 's/> [a-zA-Z0-9\-]*_/> /g' -e 's/_/ /g' diff.temp >> $UPLOAD_ROOT_PATH/release.txt
+              echo "<details>" >> $UPLOAD_ROOT_PATH/release.txt
+              echo "<summary><b>点击查看软件包增删/升级明细</b></summary>" >> $UPLOAD_ROOT_PATH/release.txt
+              echo "" >> $UPLOAD_ROOT_PATH/release.txt
+              echo "\`\`\`diff" >> $UPLOAD_ROOT_PATH/release.txt
+              sed -e "/</s/^/- /g" -e "/|/s/^/! /g" -e "/>/s/^/+ /g" -e 's/[[:space:]]//g' -e 's/<//g' -e 's/>//g' -e 's/|/ -> /g' -e 's/-> [a-zA-Z0-9\-]*_/-> /g' -e 's/_/ /g' diff.temp >> $UPLOAD_ROOT_PATH/release.txt
+              echo "\`\`\`" >> $UPLOAD_ROOT_PATH/release.txt
+              echo "</details>" >> $UPLOAD_ROOT_PATH/release.txt
             else
-              echo "没有包新增删除或版本升级" >> $UPLOAD_ROOT_PATH/release.txt
+              echo "> ℹ️ 没有软件包新增、删除或版本升级" >> $UPLOAD_ROOT_PATH/release.txt
             fi
           else
-            echo "首次构建或无历史版本，跳过包比对" >> $UPLOAD_ROOT_PATH/release.txt
+            echo "> ℹ️ 首次构建或无历史版本，跳过包比对" >> $UPLOAD_ROOT_PATH/release.txt
           fi
 
       - name: 上传固件到 Release
