@@ -1419,19 +1419,17 @@ jobs:
           fi
           END_TIME_FMT="$(date +"%Y年%m月%d日 %H时%M分%S秒")"
 
-          cat <<EOF > $UPLOAD_ROOT_PATH/release.txt
-## 🚀 OpenWrt 固件发布信息
-
-| 配置项 | 详细信息 |
-| :--- | :--- |
-| 🕒 **编译起始时间** | $START_TIME_FMT |
-| ⏱️ **编译完成时间** | $END_TIME_FMT |
-| 🏷️ **源码版本 / 分支** | $OPENWRT_TAG_BRANCH |
-| 🎯 **目标平台架构** | ${{ matrix.target }} / ${{ matrix.subtarget }} |
-| ⚙️ **编译配置名称** | ${{ matrix.config }} |
-| 🌐 **默认后台 IP** | \`$DEFAULT_IP\` |
-| 🔑 **默认登录密码** | 无密码 / \`password\` |
-EOF
+          echo "## 🚀 OpenWrt 固件发布信息" > $UPLOAD_ROOT_PATH/release.txt
+          echo "" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 配置项 | 详细信息 |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| :--- | :--- |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 🕒 **编译起始时间** | $START_TIME_FMT |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| ⏱️ **编译完成时间** | $END_TIME_FMT |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 🏷️ **源码版本 / 分支** | $OPENWRT_TAG_BRANCH |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 🎯 **目标平台架构** | ${{ matrix.target }} / ${{ matrix.subtarget }} |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| ⚙️ **编译配置名称** | ${{ matrix.config }} |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 🌐 **默认后台 IP** | \`$DEFAULT_IP\` |" >> $UPLOAD_ROOT_PATH/release.txt
+          echo "| 🔑 **默认登录密码** | 无密码 / \`password\` |" >> $UPLOAD_ROOT_PATH/release.txt
           latest_ver="$(curl -s -L --retry 6 -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" https://api.github.com/repos/${{ github.repository }}/releases 2>/dev/null | grep -E 'tag_name' | grep -E '(${{ matrix.target }}-${{ matrix.subtarget }})' | grep -E "($OPENWRT_TAG_BRANCH)" | sed -e 's/    "tag_name": "//' -e 's/",//' | sed -n '1p')"
           echo latest_ver=$latest_ver
           rm -rf $PACKAGECOMPARE_ROOT_PATH/*
